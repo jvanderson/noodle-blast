@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Noodle Blast!</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin:0; height:100%; background:#06070a; overflow:hidden; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    canvas { display:block; width:100vw; height:100vh; }
+    .hud {
+      position: fixed; left: 16px; top: 12px; z-index: 10;
+      font-size: 14px; line-height: 1.35; opacity: 0.92;
+      user-select: none; pointer-events:none;
+      text-shadow: 0 1px 0 rgba(0,0,0,0.7);
+    }
+    .hud b { font-weight: 700; }
+    .center {
+      position: fixed; inset: 0; display:flex; align-items:center; justify-content:center;
+      z-index: 9; pointer-events:none;
+    }
+    .panel {
+      width: min(520px, calc(100vw - 48px));
+      background: rgba(10, 12, 18, 0.72);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 16px;
+      padding: 18px 18px 14px;
+      box-shadow: 0 14px 45px rgba(0,0,0,0.55);
+      backdrop-filter: blur(6px);
+    }
+    .title { font-size: 26px; font-weight: 800; letter-spacing: 0.5px; margin:0 0 8px; }
+    .sub { margin:0 0 10px; opacity:0.9; }
+    .keys { display:grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin: 10px 0 6px; }
+    .krow { display:flex; justify-content:space-between; gap: 12px; opacity:0.95; }
+    .keycap {
+      display:inline-block; padding: 2px 8px; border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.06);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 12px;
+    }
+    .footer { margin-top: 10px; opacity: 0.85; font-size: 13px; }
+    .muted { opacity: 0.7; }
+    a { color: inherit; }
+  </style>
+</head>
+<body>
+  <div class="hud" id="hud"></div>
+  <div class="center" id="overlay" aria-hidden="true">
+    <div class="panel">
+      <div class="title">Noodle Blast!</div>
+      <p class="sub">Asteroids-style chaos, but the rocks are pasta shell noodles. Desktop-optimized keyboard play.</p>
+      <div class="keys">
+        <div class="krow"><span><span class="keycap">←</span> / <span class="keycap">→</span></span><span>Rotate</span></div>
+        <div class="krow"><span><span class="keycap">↑</span></span><span>Thrust</span></div>
+        <div class="krow"><span><span class="keycap">Space</span></span><span>Shoot (6-shot burst)</span></div>
+        <div class="krow"><span><span class="keycap">Enter</span></span><span>Start / Restart</span></div>
+      </div>
+      <div class="footer">
+        Every shot has a <b>proximity fuse</b>: get close to a shell noodle and it pops.
+        <div class="muted">Tip: short thrust taps + continuous rotation = smoother drifting.</div>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="c"></canvas>
+
+  <script>
+  (() => {
+    "use strict";
+
+    // ---------- Canvas / scaling ----------
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const hud = document.getElementById("hud");
+    const overlay = document.getElementById("overlay");
+
+    function resize() {
+      const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      W = window.innerWidth;
+      H = window.innerHeight;
+    }
+    let W = 0, H = 0;
+    window.addEventListener("resize", resize, { passive: true });
+    resize();
+
+    // ---------- Helpers ----------
+    const TAU = Math.PI * 2;
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const rand = (a, b) => a + Math.random() * (b - a);
+    const randi = (a, b) => Math.floor(rand(a, b + 1));
+    const hypot = Math.hypot;
+
+    function wrapPos(p) {
+      if (p.x < 0) p.x += W;
+      if (p.x >= W) p.x -= W;
+      if (p.y < 0) p.y += H;
+      if (p.y >= H) p.y -= H;
+    }
+
+    function angleToVec(a) { return { x: Math.cos(a), y: Math.sin(a) }; }
+
+    // ---------- Input ----------
+    const keys = new Set();
+    const once = new Set(); // edge-triggered keys
+    window.addEventListener("keydown", (e) => {
+      const k = e.code;
+      if (!keys.has(k)) once.add(k);
+      keys.add(k);
+
+      // Prevent page scroll for arrow keys + space
+      if (k === "ArrowUp" || k === "ArrowLeft" || k === "ArrowRight" || k === "Space") {
+        e.preventDefault();
+      }
+    }, { passive: false });
+    window.addEventListener("keyup", (e) => keys.delete(e.code), { passive: true });
+
+    // ---------- Game State ----------
+    const state = {
+      running: false,
+      score: 0,
+      lives: 3,
+      level: 1,
+      time: 0,
+      shake: 0,
+      lastShot: 0,
+      gameOver: false
+    };
+
+    const ship = {
+      x: 0, y: 0,
+      vx: 0, vy: 0,
+      angle: -Math.PI/2,
+      rotSpeed: 3.4,       // rad/s
+      thrust: 420,         // px/s^2
+      drag: 0.996,         // per frame (scaled by dt)
+      radius: 12,
+      invuln: 0
+    };
+
+    /** Pasta shell noodle "asteroids" */
+    const noodles = [];
+    /** Shots + explosions */
+    const bullets = [];
+    const particles = [];
+
+    // ---------- Spawn ----------
+    function spawnShip() {
+      ship.x = W * 0.5;
+      ship.y = H * 0.5;
+      ship.vx = 0;
+      ship.vy = 0;
+      ship.angle = -Math.PI/2;
+      ship.invuln = 2.0; // seconds
+    }
+
+    function noodleRadius(size) {
+      // size: 3 big, 2 medium, 1 small
+      return size === 3 ? 48 : size === 2 ? 30 : 18;
+    }
+
+    function spawnNoodle(size = 3, x = null, y = null, inheritVel = null) {
+      // Spawn at edge if not provided
+      if (x == null || y == null) {
+        const edge = randi(0, 3);
+        if (edge === 0) { x = -20; y = rand(0, H); }
+        if (edge === 1) { x = W + 20; y = rand(0, H); }
+        if (edge === 2) { x = rand(0, W); y = -20; }
+        if (edge === 3) { x = rand(0, W); y = H + 20; }
+      }
+      const r = noodleRadius(size);
+      const speed = rand(45, 115) * (1 + (state.level - 1) * 0.06);
+      const dir = rand(0, TAU);
+      const v = inheritVel ?? { x: Math.cos(dir) * speed, y: Math.sin(dir) * speed };
+      noodles.push({
+        x, y,
+        vx: v.x,
+        vy: v.y,
+        angle: rand(0, TAU),
+        va: rand(-1.3, 1.3),
+        size,
+        r,
+        // Slightly different "shell shape" per noodle
+        wobble: rand(0.75, 1.35),
+        ridges: randi(5, 9)
+      });
+    }
+
+    function startLevel(level) {
+      noodles.length = 0;
+      bullets.length = 0;
+      particles.length = 0;
+      state.level = level;
+      const count = Math.min(12, 3 + level + Math.floor(level * 0.6));
+      for (let i = 0; i < count; i++) spawnNoodle(3);
+    }
+
+    // ---------- Drawing: Ship ----------
+    function drawShip() {
+      const inv = ship.invuln;
+      const flash = inv > 0 ? (Math.sin(state.time * 22) * 0.5 + 0.5) : 1;
+      ctx.save();
+      ctx.translate(ship.x, ship.y);
+      ctx.rotate(ship.angle);
+
+      ctx.globalAlpha = inv > 0 ? 0.28 + flash * 0.65 : 1;
+
+      // Ship outline
+      ctx.strokeStyle = "#dbe7ff";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(16, 0);
+      ctx.lineTo(-12, -10);
+      ctx.lineTo(-8, 0);
+      ctx.lineTo(-12, 10);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Thrust flame
+      if (keys.has("ArrowUp") && state.running && !state.gameOver) {
+        ctx.globalAlpha *= 0.95;
+        ctx.strokeStyle = "#ffeab8";
+        ctx.beginPath();
+        ctx.moveTo(-10, 0);
+        ctx.lineTo(-18 - rand(0, 10), 0);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+
+    // ---------- Drawing: Noodle (pasta shell) ----------
+    function drawNoodle(n) {
+      // Stylized conchiglie shell: outer lip + inner cavity + ridges.
+      ctx.save();
+      ctx.translate(n.x, n.y);
+      ctx.rotate(n.angle);
+
+      const r = n.r;
+      const squash = 0.85 + 0.08 * Math.sin(n.angle * n.wobble);
+      ctx.scale(1.0, squash);
+
+      // Outer shell
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#f6e5b6";
+      ctx.fillStyle = "#b8904b"; // toasted pasta
+
+      ctx.beginPath();
+      // Outer "fan" shape
+      ctx.moveTo(-r * 0.9, 0);
+      ctx.quadraticCurveTo(-r * 0.2, -r * 0.95, r * 0.95, -r * 0.25);
+      ctx.quadraticCurveTo(r * 1.05, 0, r * 0.95, r * 0.25);
+      ctx.quadraticCurveTo(-r * 0.2, r * 0.95, -r * 0.9, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner cavity
+      ctx.fillStyle = "rgba(10,12,18,0.55)";
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.6, 0);
+      ctx.quadraticCurveTo(-r * 0.1, -r * 0.55, r * 0.65, -r * 0.18);
+      ctx.quadraticCurveTo(r * 0.72, 0, r * 0.65, r * 0.18);
+      ctx.quadraticCurveTo(-r * 0.1, r * 0.55, -r * 0.6, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // Ridges
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = "rgba(255, 240, 200, 0.75)";
+      ctx.lineWidth = 1.5;
+      const ridges = n.ridges;
+      for (let i = 0; i < ridges; i++) {
+        const t = i / (ridges - 1);
+        const x = -r * 0.55 + t * r * 1.2;
+        const ySpan = (0.25 + 0.7 * (1 - Math.abs(t - 0.5) * 2)) * r * 0.6;
+        ctx.beginPath();
+        ctx.moveTo(x, -ySpan);
+        ctx.lineTo(x, ySpan);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      ctx.restore();
+    }
+
+    // ---------- Bullets ----------
+    const SHOOT_COOLDOWN = 0.11; // seconds between bursts
+    const BULLET_SPEED = 620;
+    const BULLET_LIFE = 1.25;
+    const BULLET_RADIUS = 2.1;
+
+    // "Proximity fuse" range (base) scales a bit with noodle size.
+    function fuseRangeForNoodle(size) {
+      return size === 3 ? 34 : size === 2 ? 28 : 22;
+    }
+
+    function shootBurst() {
+      if (state.gameOver) return;
+
+      const now = state.time;
+      if (now - state.lastShot < SHOOT_COOLDOWN) return;
+      state.lastShot = now;
+
+      const dir = angleToVec(ship.angle);
+      const px = ship.x + dir.x * 18;
+      const py = ship.y + dir.y * 18;
+
+      // Six shots:
+      // 1) straight
+      // 2) straight (slight offset)  <-- added to satisfy "six shots" while keeping the five explicitly listed patterns
+      // 3) parabolic left
+      // 4) hyperbolic left
+      // 5) parabolic right
+      // 6) hyperbolic right
+      const shotDefs = [
+        { kind: "straight",      spread: 0.00 },
+        { kind: "straight2",     spread: 0.06 },  // subtle variation
+        { kind: "parabL",        spread: 0.00 },
+        { kind: "hypL",          spread: 0.00 },
+        { kind: "parabR",        spread: 0.00 },
+        { kind: "hypR",          spread: 0.00 },
+      ];
+
+      for (const s of shotDefs) {
+        const a = ship.angle + s.spread;
+        const dv = angleToVec(a);
+        bullets.push({
+          x: px, y: py,
+          vx: dv.x * BULLET_SPEED + ship.vx * 0.18,
+          vy: dv.y * BULLET_SPEED + ship.vy * 0.18,
+          age: 0,
+          life: BULLET_LIFE,
+          kind: s.kind,
+          // Fuse radius is per-shot and modestly generous to "feel" explosive.
+          fuse: 26
+        });
+      }
+    }
+
+    function bulletCurveAccel(b) {
+      // Produce different "feels" without requiring exact conic sections.
+      // - Parabolic: constant lateral acceleration.
+      // - Hyperbolic: strong early bend that decays with time (1/(t+1)^p), creating a sharper, asymptotic curve.
+      const t = b.age;
+      const speed = hypot(b.vx, b.vy) + 1e-6;
+      const nx = -b.vy / speed; // left normal
+      const ny =  b.vx / speed;
+
+      let ax = 0, ay = 0;
+
+      const base = 520; // tuned for screen-space feel
+      if (b.kind === "parabL") {
+        ax = nx * (-base);
+        ay = ny * (-base);
+      } else if (b.kind === "parabR") {
+        ax = nx * (base);
+        ay = ny * (base);
+      } else if (b.kind === "hypL") {
+        const k = base * 1.5 / Math.pow(t + 0.25, 1.25);
+        ax = nx * (-k);
+        ay = ny * (-k);
+      } else if (b.kind === "hypR") {
+        const k = base * 1.5 / Math.pow(t + 0.25, 1.25);
+        ax = nx * (k);
+        ay = ny * (k);
+      } else if (b.kind === "straight2") {
+        // Micro-wiggle to differentiate the second "straight" shot
+        const wig = 190 * Math.sin(t * 14);
+        ax = nx * (wig * 0.06);
+        ay = ny * (wig * 0.06);
+      }
+      return { ax, ay };
+    }
+
+    function explodeAt(x, y, intensity = 1, hue = 40) {
+      // Particles: little glowing fragments
+      const count = Math.floor(14 + intensity * 18);
+      for (let i = 0; i < count; i++) {
+        const a = rand(0, TAU);
+        const sp = rand(60, 360) * intensity;
+        particles.push({
+          x, y,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp,
+          age: 0,
+          life: rand(0.35, 0.85),
+          r: rand(1.2, 2.6) * (0.8 + intensity * 0.4),
+          hue: (hue + rand(-18, 18) + 360) % 360
+        });
+      }
+      state.shake = Math.min(10, state.shake + 2.2 * intensity);
+    }
+
+    function drawBullets() {
+      for (const b of bullets) {
+        ctx.save();
+        ctx.fillStyle = "#dbe7ff";
+        ctx.globalAlpha = 0.92;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, BULLET_RADIUS, 0, TAU);
+        ctx.fill();
+
+        // Fuse aura (subtle)
+        ctx.fillStyle = "rgba(255,235,185,0.08)";
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.fuse, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        const t = p.age / p.life;
+        const a = (1 - t) * 0.9;
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.fillStyle = `hsl(${p.hue} 80% 70%)`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // ---------- Collisions ----------
+    function dist2(ax, ay, bx, by) {
+      const dx = ax - bx, dy = ay - by;
+      return dx*dx + dy*dy;
+    }
+
+    function splitNoodle(n) {
+      const next = n.size - 1;
+      if (next <= 0) return;
+
+      const baseSpeed = hypot(n.vx, n.vy);
+      for (let i = 0; i < 2; i++) {
+        const a = rand(0, TAU);
+        const sp = baseSpeed * rand(0.75, 1.25) + rand(35, 85);
+        spawnNoodle(next, n.x, n.y, { x: Math.cos(a) * sp, y: Math.sin(a) * sp });
+      }
+    }
+
+    function scoreForSize(size) {
+      return size === 3 ? 20 : size === 2 ? 50 : 110;
+    }
+
+    function handleBulletHits() {
+      // Bullet proximity fuse: if within range => explode and destroy noodle
+      for (let bi = bullets.length - 1; bi >= 0; bi--) {
+        const b = bullets[bi];
+        const bFuse = b.fuse;
+        for (let ni = noodles.length - 1; ni >= 0; ni--) {
+          const n = noodles[ni];
+          const rr = (bFuse + n.r * 0.62);
+          if (dist2(b.x, b.y, n.x, n.y) <= rr*rr) {
+            const intensity = 0.7 + n.size * 0.55;
+            explodeAt(n.x, n.y, intensity, 40);
+            state.score += scoreForSize(n.size);
+            splitNoodle(n);
+
+            noodles.splice(ni, 1);
+            bullets.splice(bi, 1);
+            break;
+          }
+        }
+      }
+    }
+
+    function handleShipHits() {
+      if (ship.invuln > 0) return;
+      for (let i = 0; i < noodles.length; i++) {
+        const n = noodles[i];
+        const rr = ship.radius + n.r * 0.62;
+        if (dist2(ship.x, ship.y, n.x, n.y) <= rr*rr) {
+          explodeAt(ship.x, ship.y, 1.3, 210);
+          state.lives -= 1;
+          ship.invuln = 2.0;
+          ship.vx *= -0.35;
+          ship.vy *= -0.35;
+          ship.x = W * 0.5;
+          ship.y = H * 0.5;
+
+          if (state.lives <= 0) {
+            state.gameOver = true;
+            state.running = false;
+          }
+          return;
+        }
+      }
+    }
+
+    // ---------- Update ----------
+    function update(dt) {
+      state.time += dt;
+
+      // Start/restart
+      if (once.has("Enter")) {
+        if (!state.running || state.gameOver) {
+          resetGame();
+          state.running = true;
+          overlay.style.display = "none";
+        }
+      }
+      once.clear();
+
+      if (!state.running) return;
+
+      // Ship rotation + controls
+      if (!state.gameOver) {
+        if (keys.has("ArrowLeft")) ship.angle -= ship.rotSpeed * dt;
+        if (keys.has("ArrowRight")) ship.angle += ship.rotSpeed * dt;
+        ship.angle = (ship.angle + TAU) % TAU;
+
+        if (keys.has("ArrowUp")) {
+          const d = angleToVec(ship.angle);
+          ship.vx += d.x * ship.thrust * dt;
+          ship.vy += d.y * ship.thrust * dt;
+
+          // thruster sparks
+          if (Math.random() < 0.65) {
+            const back = angleToVec(ship.angle + Math.PI);
+            particles.push({
+              x: ship.x + back.x * 10 + rand(-2, 2),
+              y: ship.y + back.y * 10 + rand(-2, 2),
+              vx: back.x * rand(80, 160) + rand(-20, 20),
+              vy: back.y * rand(80, 160) + rand(-20, 20),
+              age: 0,
+              life: rand(0.12, 0.22),
+              r: rand(1.0, 2.0),
+              hue: rand(35, 55)
+            });
+          }
+        }
+
+        if (keys.has("Space")) shootBurst();
+      }
+
+      // Move ship
+      const drag = Math.pow(ship.drag, dt * 60);
+      ship.vx *= drag;
+      ship.vy *= drag;
+      ship.x += ship.vx * dt;
+      ship.y += ship.vy * dt;
+      wrapPos(ship);
+
+      ship.invuln = Math.max(0, ship.invuln - dt);
+
+      // Move noodles
+      for (const n of noodles) {
+        n.x += n.vx * dt;
+        n.y += n.vy * dt;
+        n.angle += n.va * dt;
+        wrapPos(n);
+      }
+
+      // Move bullets
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.age += dt;
+        if (b.age >= b.life) {
+          bullets.splice(i, 1);
+          continue;
+        }
+        const acc = bulletCurveAccel(b);
+        b.vx += acc.ax * dt;
+        b.vy += acc.ay * dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        wrapPos(b);
+      }
+
+      // Particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.age += dt;
+        if (p.age >= p.life) {
+          particles.splice(i, 1);
+          continue;
+        }
+        const damp = Math.pow(0.72, dt * 60);
+        p.vx *= damp;
+        p.vy *= damp;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        wrapPos(p);
+      }
+
+      // Collisions
+      handleBulletHits();
+      handleShipHits();
+
+      // Level progression
+      if (noodles.length === 0 && !state.gameOver) {
+        state.running = false;
+        state.level += 1;
+        state.lives = Math.min(5, state.lives + 1);
+        setTimeout(() => {
+          startLevel(state.level);
+          state.running = true;
+        }, 450);
+      }
+
+      state.shake = Math.max(0, state.shake - dt * 18);
+    }
+
+    // ---------- Render ----------
+    function drawStarfield() {
+      ctx.fillStyle = "#06070a";
+      ctx.fillRect(0, 0, W, H);
+
+      const step = 90;
+      const t = state.time * 0.04;
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = "rgba(219, 231, 255, 0.65)";
+      for (let y = 0; y < H + step; y += step) {
+        for (let x = 0; x < W + step; x += step) {
+          const sx = x + (Math.sin((x*0.013) + (y*0.017)) * 14) + (Math.sin(t + x*0.01) * 3);
+          const sy = y + (Math.cos((x*0.015) - (y*0.011)) * 14) + (Math.cos(t + y*0.01) * 3);
+          const r = 0.6 + (Math.abs(Math.sin(x*0.02 + y*0.03)) * 1.2);
+          ctx.beginPath();
+          ctx.arc((sx % W + W) % W, (sy % H + H) % H, r, 0, TAU);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    function render() {
+      const s = state.shake;
+      const ox = s ? rand(-s, s) : 0;
+      const oy = s ? rand(-s, s) : 0;
+
+      ctx.save();
+      ctx.translate(ox, oy);
+
+      drawStarfield();
+
+      for (const n of noodles) drawNoodle(n);
+      drawParticles();
+      drawBullets();
+      drawShip();
+
+      ctx.restore();
+
+      hud.innerHTML = `
+        <div><b>Score:</b> ${state.score.toLocaleString()} &nbsp; <b>Lives:</b> ${state.lives} &nbsp; <b>Wave:</b> ${state.level}</div>
+        <div class="muted">Arrows: rotate/thrust • Space: shoot • Proximity fuse enabled</div>
+      `;
+
+      if (!state.running || state.gameOver) {
+        overlay.style.display = "flex";
+        overlay.setAttribute("aria-hidden", "false");
+        if (state.gameOver) {
+          overlay.querySelector(".sub").textContent =
+            "Your ship is pasta dust. Press Enter to restart and blast more shell noodles.";
+        } else {
+          overlay.querySelector(".sub").textContent =
+            "Asteroids-style chaos, but the rocks are pasta shell noodles. Desktop-optimized keyboard play.";
+        }
+      } else {
+        overlay.style.display = "none";
+        overlay.setAttribute("aria-hidden", "true");
+      }
+    }
+
+    // ---------- Main Loop ----------
+    let last = performance.now();
+    function frame(ts) {
+      const dt = clamp((ts - last) / 1000, 0, 0.04);
+      last = ts;
+      update(dt);
+      render();
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+
+    // ---------- Reset / Init ----------
+    function resetGame() {
+      state.score = 0;
+      state.lives = 3;
+      state.level = 1;
+      state.time = 0;
+      state.shake = 0;
+      state.lastShot = -999;
+      state.gameOver = false;
+      spawnShip();
+      startLevel(1);
+    }
+
+    resetGame();
+    state.running = false;
+    overlay.style.display = "flex";
+  })();
+  </script>
+</body>
+</html>
